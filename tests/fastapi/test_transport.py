@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import anyio
@@ -175,4 +176,62 @@ def test_default_endpoint_still_filters_other_connections() -> None:
     with TestClient(app) as client, client.websocket_connect("/ws") as ws:
         ws.send_json(message("notify_pair"))
         ws.send_json(message("health"))
-        assert ws.receive_json()["recipient"] == "websocket"
+        reply = ws.receive_json()
+        assert reply["recipient"] == "websocket"
+        assert reply["seq"] == 1
+
+
+def test_background_event_during_recipient_resolution_is_numbered_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = FastAPI()
+    background = WebSocketEventPayload(event="notice", recipient="websocket", recipient_id="a", payload={})
+
+    @app.websocket("/ws")
+    async def connect(websocket: WebSocket) -> None:
+        endpoint = BeeflowWebSocketEndpoint(websocket, user_id=uuid4(), websocket_id="a")
+
+        async def resolve(self: Pair, recipient_id: str) -> tuple[str, ...]:
+            with anyio.fail_after(2):
+                await endpoint.send_event(background)
+            return ("a",)
+
+        monkeypatch.setattr(Pair, "resolve", resolve)
+        await endpoint.run()
+
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.send_json(message("notify_pair"))
+        notice, reply = ws.receive_json(), ws.receive_json()
+        assert (notice["event"], reply["event"]) == ("notice", "health")
+        assert [notice["seq"], reply["seq"]] == [1, 2]
+
+
+def test_default_reply_waits_for_in_flight_background_write() -> None:
+    async def exercise() -> None:
+        started = anyio.Event()
+        release = anyio.Event()
+        writes: list[str] = []
+
+        async def send_json(data: dict[str, object]) -> None:
+            writes.append(str(data["event"]))
+            if data["event"] == "notice":
+                started.set()
+                await release.wait()
+
+        websocket = WebSocket({"type": "websocket"}, AsyncMock(return_value={"type": "websocket.connect"}), AsyncMock())
+        await websocket.accept()
+        endpoint = BeeflowWebSocketEndpoint(websocket, user_id=1, websocket_id="a")
+        background = WebSocketEventPayload(event="notice", recipient="websocket", recipient_id="a", payload={})
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(websocket, "send_json", send_json)
+            with anyio.fail_after(2):
+                async with anyio.create_task_group() as tasks:
+                    tasks.start_soon(endpoint.send_event, background)
+                    await started.wait()
+                    tasks.start_soon(endpoint.receive_json, message("health"))
+                    await anyio.wait_all_tasks_blocked()
+                    assert writes == ["notice"]
+                    release.set()
+
+        assert writes == ["notice", "health"]
+
+    anyio.run(exercise)

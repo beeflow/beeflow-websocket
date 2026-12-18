@@ -88,6 +88,7 @@ class BeeflowWebSocketEndpoint:
                 websocket_id=self.websocket_id,
                 message_id_factory=self.message_id_factory,
                 sequence_provider=self._next_sequence,
+                deliver=self.send_event,
             )
 
     async def send_event(self, payload: WebSocketEventPayload) -> None:

@@ -10,6 +10,7 @@ from fastapi import WebSocket
 from beeflow_websocket.core.event_registry import EventPluginProtocol
 from beeflow_websocket.core.payloads import WebSocketEventPayload
 from beeflow_websocket.core.recipient_registry import RecipientMapDoesNotExist, RecipientRegistryMeta
+from beeflow_websocket.fastapi.transport import Delivery
 
 MessageIdFactory = Callable[[], UUID]
 SequenceProvider = Callable[[], int]
@@ -63,20 +64,23 @@ class FastAPIWebSocketEventEmitter:
         websocket_id: str,
         message_id_factory: MessageIdFactory,
         sequence_provider: SequenceProvider,
+        *,
+        deliver: Delivery | None = None,
     ) -> None:
         """Store the WebSocket connection used to publish event payloads."""
         self.websocket = websocket
         self.websocket_id = websocket_id
         self.message_id_factory = message_id_factory
         self.sequence_provider = sequence_provider
+        self._deliver = deliver if deliver is not None else self._send_direct
 
     async def emit(self, event: EventPluginProtocol) -> None:
         """Serialise and send an event payload when it targets the current WebSocket."""
-        payload = (await event.emit()).with_dispatch_metadata(
-            msg_id=self.message_id_factory(),
-            seq=self.sequence_provider(),
-        )
-        if self.websocket_id not in await resolve_recipients(payload):
-            return
+        payload = await event.emit()
+        if self.websocket_id in await resolve_recipients(payload):
+            await self._deliver(payload)
 
-        await self.websocket.send_json(payload.to_dict())
+    async def _send_direct(self, payload: WebSocketEventPayload) -> None:
+        """Support standalone emitters without an endpoint."""
+        message = payload.with_dispatch_metadata(msg_id=self.message_id_factory(), seq=self.sequence_provider())
+        await self.websocket.send_json(message.to_dict())
