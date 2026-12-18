@@ -1,15 +1,33 @@
 """FastAPI WebSocket endpoint support for Beeflow WebSocket communication."""
 
+from collections.abc import Callable
+from contextlib import nullcontext
 from uuid import UUID, uuid4
 
+from anyio import Lock
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
+from starlette.websockets import WebSocketState
 
 from beeflow_websocket.core.action_registry import ActionContext, ActionPluginProtocol, ActionRegistryMeta
-from beeflow_websocket.core.payloads import ErrorPayload, WebSocketActionPayload, WebSocketRequestIdentifier
+from beeflow_websocket.core.payloads import (
+    ErrorPayload,
+    WebSocketActionPayload,
+    WebSocketEventPayload,
+    WebSocketRequestIdentifier,
+)
 from beeflow_websocket.core.problems import INVALID_MESSAGE_PROBLEM, UNKNOWN_ACTION_PROBLEM, build_problem_type
 from beeflow_websocket.fastapi.config import get_problem_type_base_url
-from beeflow_websocket.fastapi.emitters import FastAPIWebSocketEventEmitter, MessageIdFactory
+from beeflow_websocket.fastapi.emitters import (
+    EventEmitterProtocol,
+    FastAPIWebSocketEventEmitter,
+    MessageIdFactory,
+    TransportEventEmitter,
+    WebSocketTransportProtocol,
+)
+from beeflow_websocket.fastapi.transport import InMemoryWebSocketTransport
+
+EmitterFactory = Callable[["BeeflowWebSocketEndpoint"], EventEmitterProtocol]
 
 INVALID_MESSAGE_DETAIL = (
     "Message must contain valid UUID 'msg_id' and 'req_id', a non-empty 'action' string, and an object 'payload'."
@@ -31,29 +49,74 @@ class BeeflowWebSocketEndpoint:
     def __init__(
         self,
         websocket: WebSocket,
-        user_id: int,
+        user_id: int | UUID | None = None,
         *,
         websocket_id: str | None = None,
         message_id_factory: MessageIdFactory = create_websocket_message_id,
+        context: ActionContext | None = None,
+        transport: WebSocketTransportProtocol | None = None,
+        emitter_factory: EmitterFactory | None = None,
     ) -> None:
         """Create an endpoint for one WebSocket connection."""
+        if context is not None:
+            if user_id is not None or websocket_id is not None:
+                raise ValueError("Pass either context or user_id and optional websocket_id.")
+        else:
+            if user_id is None:
+                raise ValueError("An authenticated user_id or context is required.")
+            context = ActionContext(websocket_id=websocket_id or str(uuid4()), user_id=user_id)
+
+        if transport is not None and emitter_factory is not None:
+            raise ValueError("Pass either transport or emitter_factory.")
+
         self.websocket = websocket
-        self.user_id = user_id
-        self.websocket_id = websocket_id or str(uuid4())
+        self.context = context
+        self.user_id = context.user_id
+        self.websocket_id = context.websocket_id
         self.message_id_factory = message_id_factory
         self.sequence = 0
+        self._send_lock = Lock()
+        self._transport = transport
+        self.emitter: EventEmitterProtocol
+        if emitter_factory is not None:
+            self.emitter = emitter_factory(self)
+        elif transport is not None:
+            self.emitter = TransportEventEmitter(transport)
+        else:
+            self.emitter = FastAPIWebSocketEventEmitter(
+                websocket=self.websocket,
+                websocket_id=self.websocket_id,
+                message_id_factory=self.message_id_factory,
+                sequence_provider=self._next_sequence,
+            )
 
-    async def run(self) -> None:
-        """Accept the connection and dispatch JSON messages until the client disconnects."""
-        await self.websocket.accept()
-
-        while True:
-            try:
-                content = await self.websocket.receive_json()
-            except WebSocketDisconnect:
+    async def send_event(self, payload: WebSocketEventPayload) -> None:
+        """Assign delivery metadata and serialize writes on this destination connection."""
+        async with self._send_lock:
+            if self.websocket.application_state == WebSocketState.DISCONNECTED:
                 return
 
-            await self.receive_json(content)
+            message = payload.with_dispatch_metadata(msg_id=self.message_id_factory(), seq=self._next_sequence())
+            await self.websocket.send_json(message.to_dict())
+
+    async def run(self) -> None:
+        """Accept a new socket or continue after application-level authentication."""
+        if self.websocket.application_state == WebSocketState.CONNECTING:
+            await self.websocket.accept()
+
+        registration = (
+            self._transport.register(self.websocket_id, self.send_event)
+            if isinstance(self._transport, InMemoryWebSocketTransport)
+            else nullcontext()
+        )
+        with registration:
+            while True:
+                try:
+                    content = await self.websocket.receive_json()
+                except WebSocketDisconnect:
+                    return
+
+                await self.receive_json(content)
 
     async def receive_json(self, content: object) -> None:
         """Validate one inbound JSON message and dispatch it as a client action."""
@@ -72,16 +135,8 @@ class BeeflowWebSocketEndpoint:
             await self._send_unknown_action_error(message.action, message.req_id)
             return
 
-        emitter = FastAPIWebSocketEventEmitter(
-            websocket=self.websocket,
-            websocket_id=self.websocket_id,
-            message_id_factory=self.message_id_factory,
-            sequence_provider=self._next_sequence,
-        )
-        action_context = ActionContext(websocket_id=self.websocket_id, user_id=self.user_id)
-
-        async for event in action_class().execute(message, action_context):
-            await emitter.emit(event)
+        async for event in action_class().execute(message, self.context):
+            await self.emitter.emit(event)
 
     def _get_action_class(self, action_name: str) -> type[ActionPluginProtocol] | None:
         """Return the action class registered for the client action name."""
@@ -117,7 +172,8 @@ class BeeflowWebSocketEndpoint:
 
     async def _send_problem(self, payload: ErrorPayload) -> None:
         """Send a Problem Details payload through the WebSocket JSON channel."""
-        await self.websocket.send_json(payload.with_message_id(self.message_id_factory()).to_dict())
+        async with self._send_lock:
+            await self.websocket.send_json(payload.with_message_id(self.message_id_factory()).to_dict())
 
     def _connection_path(self) -> str:
         """Return the current WebSocket path used as the Problem Details instance URI."""
@@ -143,13 +199,19 @@ class BeeflowWebSocketEndpoint:
 
 async def handle_beeflow_websocket(
     websocket: WebSocket,
-    user_id: int,
+    user_id: int | UUID | None = None,
     *,
     websocket_id: str | None = None,
+    context: ActionContext | None = None,
+    transport: WebSocketTransportProtocol | None = None,
+    emitter_factory: EmitterFactory | None = None,
 ) -> None:
     """Run the default Beeflow FastAPI WebSocket endpoint for one authenticated user."""
     await BeeflowWebSocketEndpoint(
         websocket,
         user_id=user_id,
         websocket_id=websocket_id,
+        context=context,
+        transport=transport,
+        emitter_factory=emitter_factory,
     ).run()

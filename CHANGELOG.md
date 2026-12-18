@@ -6,6 +6,14 @@ This project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
+### Added
+
+- Support UUID user IDs alongside positive integers in action contexts and FastAPI.
+- Accept authenticated contexts and already accepted FastAPI sockets.
+- Add optional FastAPI event emitter factories and transports, including in-memory routing with per-connection delivery metadata.
+
 ## [0.3.0] - 2026-05-05
 
 ### Added
