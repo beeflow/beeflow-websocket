@@ -4,8 +4,9 @@ Author Rafal Przetakowski <rafal.p@beeflow.co.uk>"""
 
 from collections.abc import AsyncIterator
 from typing import Protocol, cast
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
 
 from beeflow_websocket.core.event_registry import EventPluginProtocol
 from beeflow_websocket.core.payloads import WebSocketActionPayload
@@ -17,7 +18,7 @@ class ActionContext(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     websocket_id: str = Field(min_length=1)
-    user_id: int = Field(gt=0)
+    user_id: PositiveInt | UUID
 
     @field_validator("websocket_id")
     @classmethod

@@ -59,8 +59,14 @@ beeflow_websocket/
 - generowanie backendowego `msg_id`
 - licznik `seq` dla połączenia WebSocket
 
-Adapter FastAPI obsługuje bezpośrednie odpowiedzi na bieżącym połączeniu WebSocket. Broadcast między połączeniami
-albo zewnętrzny pub/sub powinien być osobnym managerem połączeń.
+Adapter FastAPI domyślnie wysyła odpowiedzi do bieżącego połączenia. Przekaż tę samą instancję
+`InMemoryWebSocketTransport` do endpointów w jednej pętli zdarzeń, aby wysyłać zdarzenia do wielu połączeń.
+Aplikacja odpowiada za uprawnienia i wybór identyfikatorów połączeń przez resolver. Każde połączenie docelowe
+nadaje własne `msg_id` i `seq`. Z timera można wywołać `await TransportEventEmitter(transport).emit(event)`.
+Dla kolejek lub wielu procesów przekaż własny `transport`. Parametr `emitter_factory` pozwala zastąpić logikę
+kierowania zdarzeń. Handler przyjmuje dodatni identyfikator całkowity lub UUID jako `user_id`. Po zaakceptowaniu
+połączenia i uwierzytelnieniu użytkownika można też przekazać gotowy `context`.
+Zobacz [przykład integracji z FastAPI](../../README.md#fastapi-delivery-to-multiple-connections).
 
 `flask` zawiera integrację z Flask-Sock:
 
@@ -115,7 +121,7 @@ Paczka trzyma integracje frameworków jako opcjonalne zależności:
 | --- | --- | --- | --- |
 | `beeflow-websocket` | `pydantic` | Django, Channels, FastAPI, Flask, serwery WebSocket | Dodaj extra dla frameworka, jeśli projekt używa wspieranego adaptera. |
 | `beeflow-websocket[django]` | `django`, `channels` | `daphne`, `channels-redis`, serwer Redis | Dodaj `daphne`, jeśli aplikacja ma obsługiwać Django Channels przez Daphne. Dodaj `channels-redis` i Redis, jeśli używasz Redis channel layer dla grup, wielu procesów workerów albo komunikacji między instancjami. |
-| `beeflow-websocket[fastapi]` | `fastapi` | serwery ASGI, np. `uvicorn` albo `hypercorn`, zewnętrzny pub/sub, managery połączeń | Dodaj serwer ASGI, jeśli aplikacja jeszcze go nie zapewnia. Dodaj Redis albo inną warstwę pub/sub tylko wtedy, gdy broadcast ma działać między połączeniami, workerami albo instancjami. |
+| `beeflow-websocket[fastapi]` | `fastapi`, `anyio` | serwery ASGI, np. `uvicorn` albo `hypercorn`, zewnętrzny pub/sub, managery połączeń | Dodaj serwer ASGI, jeśli aplikacja jeszcze go nie zapewnia. Dodaj Redis albo inną warstwę pub/sub tylko wtedy, gdy broadcast ma działać między workerami albo instancjami. |
 | `beeflow-websocket[flask]` | `flask`, `flask-sock` | serwery produkcyjne, np. `gunicorn`, zewnętrzny pub/sub, managery połączeń | Dodaj serwer produkcyjny używany przez deployment aplikacji. Dodaj Redis albo inną warstwę pub/sub tylko wtedy, gdy broadcast ma działać między połączeniami, workerami albo instancjami. |
 
 ## Kontrakt Wejściowy

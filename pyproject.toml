@@ -1,6 +1,6 @@
 [project]
 name = "beeflow-websocket"
-version = "0.3.0"
+version = "0.4.0"
 description = "Typed WebSocket action and event dispatch with optional framework adapters."
 readme = "README.md"
 authors = [
@@ -17,6 +17,7 @@ django = [
     "django>=4.2,<7",
 ]
 fastapi = [
+    "anyio>=3.6.2",
     "fastapi>=0.115,<1",
 ]
 flask = [

@@ -53,7 +53,7 @@ external pub/sub, and application-level auth remain the responsibility of the ap
 | --- | --- | --- | --- |
 | `beeflow-websocket` | `pydantic` | Django, Channels, FastAPI, Flask, WebSocket servers | Add a framework extra when the project uses a supported adapter. |
 | `beeflow-websocket[django]` | `django`, `channels` | `daphne`, `channels-redis`, Redis server | Add `daphne` when serving Django Channels with Daphne. Add `channels-redis` and Redis when using a Redis channel layer for groups, multi-process workers, or cross-instance delivery. |
-| `beeflow-websocket[fastapi]` | `fastapi` | ASGI servers such as `uvicorn` or `hypercorn`, external pub/sub, connection managers | Add an ASGI server if the application does not already provide one. Add Redis or another pub/sub layer only when broadcasting across connections, workers, or instances. |
+| `beeflow-websocket[fastapi]` | `fastapi`, `anyio` | ASGI servers such as `uvicorn` or `hypercorn`, external pub/sub, connection managers | Add an ASGI server if the application does not already provide one. Add Redis or another pub/sub layer only when broadcasting across workers or instances. |
 | `beeflow-websocket[flask]` | `flask`, `flask-sock` | Production servers such as `gunicorn`, external pub/sub, connection managers | Add the production server used by the application deployment. Add Redis or another pub/sub layer only when broadcasting across connections, workers, or instances. |
 
 Local development from this repository:
@@ -331,10 +331,47 @@ async def websocket_endpoint(websocket: WebSocket, user_id: int = Depends(get_cu
     await handle_beeflow_websocket(websocket, user_id=user_id)
 ```
 
-The route path is fully controlled by the application. Use `@app.websocket("/api/ws/")` or any other path when the
-project does not want `/ws/`. The FastAPI adapter handles the current WebSocket connection directly and accepts it
-inside `handle_beeflow_websocket`. Cross-connection broadcast, connection registries, and external pub/sub belong in
-the application layer.
+The application chooses the route and authenticates the user. Pass a positive integer or UUID as `user_id`.
+If you authenticate the first frame yourself, call `await websocket.accept()`, validate the credentials with your
+own timeout and message size limits, then pass `context=ActionContext(websocket_id=..., user_id=...)` instead of
+`user_id` and `websocket_id`. The handler accepts a new socket only once.
+
+### FastAPI delivery to multiple connections
+
+By default each endpoint sends only to its own socket. To route events to other connections on the same event
+loop, share one transport across authenticated endpoints. This example uses the dependency from the previous
+example and replaces the route.
+
+```python
+from uuid import uuid4
+
+from beeflow_websocket.fastapi import InMemoryWebSocketTransport, TransportEventEmitter
+
+transport = InMemoryWebSocketTransport()
+
+
+@app.websocket("/ws/")
+async def websocket_endpoint(websocket: WebSocket, user_id: int = Depends(get_current_user_id)) -> None:
+    connection_id = str(uuid4())
+    await handle_beeflow_websocket(
+        websocket, user_id=user_id, websocket_id=connection_id, transport=transport
+    )
+
+
+emitter = TransportEventEmitter(transport)
+```
+
+The handler registers the connection for the duration of its receive loop. Keep group membership and authorization
+in the application. A registered recipient resolver returns the authorized connection IDs for a group.
+Use a fresh, server-generated ID for each connection. The emitter resolves the destination once, removes duplicates
+and delivers concurrently. Each destination assigns its own `msg_id` and increments its own `seq`. Problem Details
+responses stay local and do not consume sequence numbers. To publish from a timer, call `await emitter.emit(event)`.
+
+Delivery waits for all sends. For bounded queues, slow-client policies or routing across workers, implement
+`WebSocketTransportProtocol.send(websocket_id, payload)` and pass the instance as `transport=`. The destination
+can call `await endpoint.send_event(payload)` to assign metadata and serialize writes. Custom transports manage
+their own connections. To replace event routing entirely, pass `emitter_factory=` instead of `transport=`.
+The factory receives the endpoint once and returns an object with an async `emit(event)` method.
 
 If the FastAPI app is not configured with a problem type base URL, error payloads use `about:blank` as their Problem
 Details `type`. Run the app with the ASGI server already used by the project, for example `uvicorn my_app.main:app`.

@@ -290,6 +290,16 @@ class ErrorPayloadTests(TestCase):
 class ActionContextTests(TestCase):
     """Verify action dispatch context validation."""
 
+    def test_user_id_accepts_uuid_and_preserves_positive_integers(self) -> None:
+        for value in (CLIENT_MESSAGE_ID, str(CLIENT_MESSAGE_ID)):
+            self.assertEqual(
+                ActionContext.model_validate({"websocket_id": "a", "user_id": value}).user_id, CLIENT_MESSAGE_ID
+            )
+        self.assertEqual(ActionContext(websocket_id="a", user_id=7).user_id, 7)
+        for invalid in (0, -1, "invalid"):
+            with self.assertRaises(ValidationError):
+                ActionContext.model_validate({"websocket_id": "a", "user_id": invalid})
+
     def test_action_context_rejects_blank_websocket_id(self) -> None:
         """Action context requires a concrete WebSocket connection identifier."""
         with self.assertRaises(ValidationError):

@@ -59,8 +59,12 @@ beeflow_websocket/
 - backend `msg_id` generation
 - per-connection WebSocket `seq` counter
 
-The FastAPI adapter handles direct responses on the current WebSocket connection. Cross-connection broadcast or
-external pub/sub belongs in a separate connection manager.
+The FastAPI adapter sends to the current WebSocket by default. Pass one shared `InMemoryWebSocketTransport`
+to the endpoints on one event loop to deliver to multiple connections. Recipient resolvers select authorized
+connection IDs. Each destination assigns its own `msg_id` and `seq`. Use `TransportEventEmitter(transport).emit(event)`
+for events from timers. Supply a custom `transport` for queues or multiple workers, or replace the routing logic
+with `emitter_factory`. The handler accepts a positive integer or UUID as `user_id`. It also accepts an authenticated
+`context` on an already accepted connection. See the [FastAPI example](../../README.md#fastapi-delivery-to-multiple-connections).
 
 `flask` contains the Flask-Sock integration:
 
@@ -115,7 +119,7 @@ The package keeps framework integrations optional:
 | --- | --- | --- | --- |
 | `beeflow-websocket` | `pydantic` | Django, Channels, FastAPI, Flask, WebSocket servers | Add a framework extra when the project uses a supported adapter. |
 | `beeflow-websocket[django]` | `django`, `channels` | `daphne`, `channels-redis`, Redis server | Add `daphne` when serving Django Channels with Daphne. Add `channels-redis` and Redis when using a Redis channel layer for groups, multi-process workers, or cross-instance delivery. |
-| `beeflow-websocket[fastapi]` | `fastapi` | ASGI servers such as `uvicorn` or `hypercorn`, external pub/sub, connection managers | Add an ASGI server if the application does not already provide one. Add Redis or another pub/sub layer only when broadcasting across connections, workers, or instances. |
+| `beeflow-websocket[fastapi]` | `fastapi`, `anyio` | ASGI servers such as `uvicorn` or `hypercorn`, external pub/sub, connection managers | Add an ASGI server if the application does not already provide one. Add Redis or another pub/sub layer only when broadcasting across workers or instances. |
 | `beeflow-websocket[flask]` | `flask`, `flask-sock` | Production servers such as `gunicorn`, external pub/sub, connection managers | Add the production server used by the application deployment. Add Redis or another pub/sub layer only when broadcasting across connections, workers, or instances. |
 
 ## Input Contract
